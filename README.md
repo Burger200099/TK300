@@ -29,11 +29,11 @@ updating the other three. The panel may retain the last temperature.
 - For temperature, the current code selects a Radeon 780M and loads
   `C:\Windows\System32\amdadlx64.dll` from the installed AMD graphics driver.
 
-**Check the device path before building for another machine.** The
-[`Device` constant](src/frmmain.pas) includes a Windows device instance
-identifier that can differ even between TK300 units. The program currently
-opens that exact path. If the identifiers differ, update the constant to
-match your display's HID interface path and rebuild.
+The monitor discovers the display automatically by USB vendor ID, product
+ID and 65-byte HID output report length. It caches the path and searches
+again if the cached interface cannot be opened or no longer matches.
+If discovery finds multiple matching interfaces, it stops the update
+instead of guessing which one to use.
 
 ## Build from source
 
@@ -129,8 +129,8 @@ one reminder every five minutes per category. Panel and GPU failures are
 tracked independently.
 
 If the desktop application reports an existing instance, stop the service
-before opening the GUI. For repeated panel errors, check the device path
-and whether another application has the panel open. Each pending HID write
+before opening the GUI. For repeated panel errors, check whether Windows
+detects the panel and whether another application has exclusive access. Each pending HID write
 has a one-second timeout.
 
 ## Source guide
@@ -140,6 +140,7 @@ has a one-second timeout.
 | [TK300.lpr](TK300.lpr) | Startup mode and single-instance control |
 | [frmmain.pas](src/frmmain.pas) | Desktop controls, setup commands and packet encoder |
 | [tkbkg.pas](src/tkbkg.pas) | Service lifecycle, polling and byte-by-byte protocol notes |
+| [hiddevice.pas](src/hiddevice.pas) | Automatic panel discovery and interface validation |
 | [panelio.pas](src/panelio.pas) | USB HID writes, timeout and cancellation |
 | [amdtemp.pas](src/amdtemp.pas) | AMD ADLX interface and temperature readings |
 | [systemstats.pas](src/systemstats.pas) | CPU, memory and volume statistics |
