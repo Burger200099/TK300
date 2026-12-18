@@ -9,9 +9,6 @@ uses
   Buttons, Interfaces, Clipbrd, PanelIO, SystemStats, amdtemp;
 
 const
-  Device =
-    '\\?\hid#vid_3767&pid_1616#7&5c6094&0&0000#' +
-    '{4d1e55b2-f16f-11cf-88cb-001111000030}';
   AddrMap: array[0..3] of Byte =
     ($04, $00, $20, $24);
   Names: array[0..3] of string =
@@ -69,6 +66,10 @@ uses WinEvent;
 
 {$R *.lfm}
 
+{ **********************************************************
+  function Packet
+  Encode a panel address and reading in a 65-byte HID report.
+********************************************************** }
 function Packet(A, V: Byte): TReport;
 var
   C: Word;
@@ -76,29 +77,23 @@ var
 begin
   FillChar(Result, SizeOf(Result), 0);
 
-  // HID report ID
-  Result[0] := $00;
+  Result[0] := $00;  // HID report ID
 
-  // Packet header
-  Result[1] := $5A;
+  Result[1] := $5A;  // Packet header
   Result[2] := $A5;
 
-  // Payload length including CRC
-  Result[3] := 13;
+  Result[3] := 13;  // Payload length including CRC
 
-  // Proposed write command
-  Result[4] := $10;
+  Result[4] := $10;  // Proposed write command
 
-  // Register address
-  Result[5] := $00;
+  Result[5] := $00;  // Register address
   Result[6] := A;
 
   // Proposed big-endian 64-bit value.
   // Bytes 7 through 13 are already zero.
   Result[14] := V;
 
-  // CRC-16/MODBUS
-  C := $FFFF;
+  C := $FFFF;  // CRC-16/MODBUS
 
   for I := 4 to 14 do
   begin
@@ -119,6 +114,10 @@ end;
 
 { TFormMain }
 
+{ **********************************************************
+  procedure TFormMain.DoSend
+  Validate all four readings and send the reports after confirmation.
+********************************************************** }
 procedure TFormMain.DoSend(Sender: TObject);
 var
   R: array[0..3] of TReport;
@@ -126,58 +125,45 @@ var
   S: string;
   H: THandle;
 begin
-  S := 'Experimental writes to 3767:1616' +
-       ' (padding omitted)' + LineEnding;
-
-  // Validate all four edits before sending anything
-  for I := 0 to 3 do
+  S := 'Experimental writes to 3767:1616 (padding omitted)' + LineEnding;
+  I := 0;
+  while I <= High(R) do
   begin
-    if not TryStrToInt(E[I].Text, V)
-       or (V < 0)
-       or (V > 100) then
+    if not TryStrToInt(E[I].Text, V) or (V < 0) or (V > 100) then
     begin
-      ShowMessage(Names[I] +
-        ' must be between 0 and 100');
-      Exit;
+      ShowMessage(Names[I] + ' must be between 0 and 100');
+      Break;
     end;
-
     R[I] := Packet(AddrMap[I], V);
-
-    S := S + LineEnding +
-         Names[I] + LineEnding;
-
+    S := S + LineEnding + Names[I] + LineEnding;
     for J := 0 to 16 do
       S := S + IntToHex(R[I, J], 2) + ' ';
+    Inc(I);
   end;
 
-  // Preview packets before writing
-  if MessageDlg(
-    S + LineEnding + 'Send once?',
-    mtConfirmation,
-    [mbYes, mbNo],
-    0
-  ) <> mrYes then
-    Exit;
-
-  // Open the Windows HID device
-  H := OpenPanel(Device);
-
-  try
-    for I := 0 to 3 do
+  if I > High(R) then  // All four values passed validation.
+  begin
+    if MessageDlg(S + LineEnding + 'Send once?', mtConfirmation, [mbYes, mbNo], 0) = mrYes then
     begin
-      WritePanel(H, R[I]);
-
-      Sleep(50);
+      H := OpenPanel;
+      try
+        for I := 0 to High(R) do
+        begin
+          WritePanel(H, R[I]);
+          Sleep(50);
+        end;
+      finally
+        ClosePanel(H);
+      end;
+      ShowMessage('Four reports written. Check the display.');
     end;
-  finally
-    ClosePanel(H);
   end;
-
-  ShowMessage(
-    'Four reports written. Check the display.'
-  );
 end;
 
+{ **********************************************************
+  procedure TFormMain.chkAutoChange
+  Apply the monitoring selection and restore manual mode on failure.
+********************************************************** }
 procedure TFormMain.chkAutoChange(Sender: TObject);
 begin
   try
@@ -188,53 +174,51 @@ begin
       chkAuto.Checked := False;
       SetAutomaticMode(False);
 
-      ShowMessage(
-        'Unable to start monitoring:' +
-        LineEnding + Ex.Message
-      );
+      ShowMessage('Unable to start monitoring:' + LineEnding + Ex.Message);
     end;
   end;
 end;
 
+{ **********************************************************
+  procedure TFormMain.btnTestGPUClick
+  Read the GPU temperature once and display the result or diagnostic.
+********************************************************** }
 procedure TFormMain.btnTestGPUClick(Sender: TObject);
 var
   Temp: Double;
 begin
-  if not InitAMDTemperature then
+  if InitAMDTemperature then
   begin
-    ShowMessage(
-      'ADLX initialization failed.' +
-      LineEnding + LineEnding +
-      AMDTemperatureError
-    );
-
-    Exit;
-  end;
-
-  try
-    Temp := GetGPUTemperature;
-
-    if Temp < 0 then
-      ShowMessage('Temperature reading failed.' + LineEnding + LineEnding +
-        AMDTemperatureError)
-    else
-      ShowMessage(Format('Radeon 780M Temperature: %.1f °C',
-        [Temp]));
-
-  finally
-    CloseAMDTemperature;
-  end;
+    try
+      Temp := GetGPUTemperature;
+      if Temp < 0 then
+        ShowMessage('Temperature reading failed.' + LineEnding + LineEnding + AMDTemperatureError)
+      else
+        ShowMessage(Format('Radeon 780M Temperature: %.1f °C', [Temp]));
+    finally
+      CloseAMDTemperature;
+    end;
+  end
+  else
+    ShowMessage('ADLX initialization failed.' + LineEnding + LineEnding + AMDTemperatureError);
 end;
 
+{ **********************************************************
+  procedure TFormMain.CopyCommand
+  Copy the complete setup command beside the selected button.
+********************************************************** }
 procedure TFormMain.CopyCommand(Sender: TObject);
 begin
-  // Copy the entire field, regardless of the visible or selected range.
   if Sender = SpeedButton1 then
     Clipboard.AsText := Edit5.Text
   else if Sender = SpeedButton2 then
     Clipboard.AsText := Edit6.Text;
 end;
 
+{ **********************************************************
+  procedure TFormMain.FormCreate
+  Prepare the installation commands, field mapping and initial sensor session.
+********************************************************** }
 procedure TFormMain.FormCreate(Sender: TObject);
 var
   InstalledExe: string;
@@ -242,8 +226,7 @@ begin
   // Install first. Both startup methods refer to this exact executable.
   // Double quotes protect spaces in the Windows command line. QuotedStr
   // then escapes apostrophes for a single-quoted PowerShell argument.
-  InstalledExe := '"' + ExtractFilePath(ParamStr(0)) +
-    ExtractFileName(ParamStr(0)) + '"';
+  InstalledExe := '"' + ExtractFilePath(ParamStr(0)) + ExtractFileName(ParamStr(0)) + '"';
   Edit5.Text := RegisterSourceCommand +
     'New-ItemProperty -Path ''HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'' ' +
     '-Name ''TK300Monitor'' -PropertyType String -Value ' +
@@ -266,16 +249,23 @@ begin
 
   Caption := 'TK300 Monitor - Manual';
   if not InitAMDTemperature then
-    ShowMessage('ADLX initialization failed: ' +
-      AMDTemperatureError);
+    ShowMessage('ADLX initialization failed: ' + AMDTemperatureError);
 end;
 
+{ **********************************************************
+  procedure TFormMain.FormDestroy
+  Stop timer updates before releasing the AMD session.
+********************************************************** }
 procedure TFormMain.FormDestroy(Sender: TObject);
 begin
   Timer1.Enabled := False;
   CloseAMDTemperature;
 end;
 
+{ **********************************************************
+  procedure TFormMain.Timer1Timer
+  Refresh the panel and suspend automatic monitoring on failure.
+********************************************************** }
 procedure TFormMain.Timer1Timer(Sender: TObject);
 begin
   Timer1.Enabled := False;
@@ -284,9 +274,7 @@ begin
     try
       SendAutomaticValues;
 
-      Caption :=
-        'TK300 Monitor - Automatic - ' +
-        FormatDateTime('hh:nn:ss', Now);
+      Caption := 'TK300 Monitor - Automatic - ' + FormatDateTime('hh:nn:ss', Now);
 
     except
       on Ex: Exception do
@@ -294,11 +282,7 @@ begin
         chkAuto.Checked := False;
         SetAutomaticMode(False);
 
-        ShowMessage(
-          'Automatic monitoring stopped.' +
-          LineEnding + LineEnding +
-          Ex.Message
-        );
+        ShowMessage('Automatic monitoring stopped.' + LineEnding + LineEnding + Ex.Message);
       end;
     end;
 
@@ -307,6 +291,10 @@ begin
   end;
 end;
 
+{ **********************************************************
+  procedure TFormMain.SetAutomaticMode
+  Switch between manual entry and timed sampling.
+********************************************************** }
 procedure TFormMain.SetAutomaticMode(FEnabled: Boolean);
 begin
   Timer1.Enabled := False;
@@ -330,6 +318,10 @@ begin
     Caption := 'TK300 Monitor - Manual';
 end;
 
+{ **********************************************************
+  procedure TFormMain.SendAutomaticValues
+  Display current measurements and send each available value to the panel.
+********************************************************** }
 procedure TFormMain.SendAutomaticValues;
 var
   H: THandle;
@@ -338,8 +330,7 @@ var
   I: Integer;
   Temp: Double;
 begin
-  // Collect live measurements
-  Temp := GetGPUTemperature;
+  Temp := GetGPUTemperature;  // Collect live measurements
 
   if Temp >= 0 then
     Values[0] := Round(Temp)
@@ -350,8 +341,7 @@ begin
   Values[2] := GetRAMUsage;
   Values[3] := GetSSDUsage('C');
 
-  // Update the four edits
-  for I := 0 to 3 do
+  for I := 0 to 3 do  // Update the four edits
   begin
     if Values[I] >= 0 then
       E[I].Text := IntToStr(Values[I])
@@ -359,22 +349,18 @@ begin
       E[I].Text := 'N/A';
   end;
 
-  // Open TK300 display
-  H := OpenPanel(Device);
+  H := OpenPanel;  // Open TK300 display
 
   try
     for I := 0 to 3 do
     begin
-      // Skip unavailable sensor readings
-      if Values[I] < 0 then
-        Continue;
-
-      R := Packet(AddrMap[I], Values[I]);
-
-      WritePanel(H, R);
-
-      if I < 3 then
-        Sleep(50);
+      if Values[I] >= 0 then  // Skip unavailable sensor readings.
+      begin
+        R := Packet(AddrMap[I], Values[I]);
+        WritePanel(H, R);
+        if I < 3 then
+          Sleep(50);
+      end;
     end;
   finally
     ClosePanel(H);

@@ -14,6 +14,14 @@
       </XPManifest>
       <Icon Value="0"/>
     </General>
+    <VersionInfo>
+      <UseVersionInfo Value="True"/>
+      <AutoIncrementBuild Value="True"/>
+      <MinorVersionNr Value="1"/>
+      <RevisionNr Value="1"/>
+      <BuildNr Value="2"/>
+      <StringTable FileDescription="TK300 Mini-PC Display" InternalName="TK300" LegalCopyright="© 2026 Eric Hoffman" OriginalFilename="TK300" ProductName="TK300" ProductVersion="0.1"/>
+    </VersionInfo>
     <BuildModes>
       <Item Name="Default" Default="True"/>
       <Item Name="x64">
@@ -96,6 +104,16 @@
         <Filename Value="src\winevent.pas"/>
         <IsPartOfProject Value="True"/>
         <UnitName Value="WinEvent"/>
+      </Unit>
+      <Unit>
+        <Filename Value="src\panelio.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="PanelIO"/>
+      </Unit>
+      <Unit>
+        <Filename Value="src\hiddevice.pas"/>
+        <IsPartOfProject Value="True"/>
+        <UnitName Value="HIDDevice"/>
       </Unit>
     </Units>
   </ProjectOptions>

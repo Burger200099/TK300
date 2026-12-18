@@ -4,22 +4,24 @@ unit PanelIO;
 
 interface
 
-uses Windows, SysUtils;
+uses Windows, SysUtils, HIDDevice;
 
 const
   WriteTimeoutMs = 1000;
 
 type
-  TReport = array[0..64] of Byte;
+  TReport = array[0..TK300_REPORT_SIZE - 1] of Byte;
 
-function OpenPanel(const Path: string): THandle;
-// False means the service requested shutdown. I/O failures raise exceptions.
-function WritePanel(var H: THandle; const Report: TReport;
-  StopEvent: THandle = 0): Boolean;
+function OpenPanel: THandle;
+function WritePanel(var H: THandle; const Report: TReport; StopEvent: THandle = 0): Boolean;
 procedure ClosePanel(var H: THandle);
 
 implementation
 
+{ **********************************************************
+  function CancelRequest
+  Ask Windows to cancel the specified overlapped write.
+********************************************************** }
 function CancelRequest(H: THandle; Op: POverlapped): BOOL; stdcall;
   external 'kernel32.dll' name 'CancelIoEx';
 
@@ -30,77 +32,107 @@ var
   Op: TOverlapped;
   Retired: THandle;
 
+{ **********************************************************
+  procedure ClosePanel
+  Close the active panel handle and clear the caller's copy.
+********************************************************** }
 procedure ClosePanel(var H: THandle);
 begin
-  if H <> 0 then CloseHandle(H);
+  if H <> 0 then
+    CloseHandle(H);
   H := 0;
 end;
 
+{ **********************************************************
+  procedure ReapCancelled
+  Release a cancelled request only after Windows signals completion.
+********************************************************** }
 procedure ReapCancelled;
 begin
-  if Retired = 0 then Exit;
-  if WaitForSingleObject(Op.hEvent, 0) <> WAIT_OBJECT_0 then
-    raise Exception.Create('Previous HID write is still cancelling');
-  ClosePanel(Retired);
-  CloseHandle(Op.hEvent);
-  Op.hEvent := 0;
+  if Retired <> 0 then
+  begin
+    if WaitForSingleObject(Op.hEvent, 0) <> WAIT_OBJECT_0 then
+      raise Exception.Create('Previous HID write is still cancelling');
+    ClosePanel(Retired);
+    CloseHandle(Op.hEvent);
+    Op.hEvent := 0;
+  end;
 end;
 
-function OpenPanel(const Path: string): THandle;
+{ **********************************************************
+  function OpenPanel
+  Open the HID interface for overlapped writes.
+********************************************************** }
+function OpenPanel: THandle;
 begin
   ReapCancelled;
-  Result := CreateFileW(PWideChar(UTF8Decode(Path)), GENERIC_WRITE,
-    FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING,
-    FILE_FLAG_OVERLAPPED, 0);
-  if Result = INVALID_HANDLE_VALUE then RaiseLastOSError;
+  Result := OpenTK300Device;
 end;
 
-function WritePanel(var H: THandle; const Report: TReport;
-  StopEvent: THandle): Boolean;
+{ **********************************************************
+  function AwaitWrite
+  Wait for completion, shutdown or timeout. Shutdown returns False.
+********************************************************** }
+function AwaitWrite(var H: THandle; StopEvent: THandle; out Written: DWORD): Boolean;
 var
   Events: array[0..1] of THandle;
-  Count, Written, Status, Err: DWORD;
+  Count, Status, Err: DWORD;
 begin
-  Result := False;
-  ReapCancelled;
-  if (StopEvent <> 0) and (WaitForSingleObject(StopEvent, 0) = WAIT_OBJECT_0) then
-    Exit;
+  Events[0] := Op.hEvent;
+  Events[1] := StopEvent;
+  Count := 1 + Ord(StopEvent <> 0);
+  Status := WaitForMultipleObjects(Count, PWOHandleArray(@Events), False, WriteTimeoutMs);
+  Err := GetLastError;
+  Result := Status = WAIT_OBJECT_0;
+  if Result then
+  begin
+    if not GetOverlappedResult(H, Op, Written, False) then
+      RaiseLastOSError;
+  end
+  else
+  begin
+    // Cancellation is asynchronous and may race normal completion.
+    // Retain the handle and buffer until the completion event signals.
+    CancelRequest(H, @Op);
+    Retired := H;
+    H := 0;
+    if Status = WAIT_TIMEOUT then
+      raise Exception.CreateFmt('HID write timed out after %d ms', [WriteTimeoutMs]);
+    if Status <> WAIT_OBJECT_0 + 1 then
+      RaiseLastOSError(Err);
+  end;
+end;
 
-  Buffer := Report;
-  FillChar(Op, SizeOf(Op), 0);
-  Op.hEvent := CreateEvent(nil, True, False, nil);
-  if Op.hEvent = 0 then RaiseLastOSError;
-  try
-    if not WriteFile(H, Buffer, SizeOf(Buffer), Written, @Op) then
-    begin
-      if GetLastError <> ERROR_IO_PENDING then RaiseLastOSError;
-      Events[0] := Op.hEvent;
-      Events[1] := StopEvent;
-      Count := 1 + Ord(StopEvent <> 0);
-      Status := WaitForMultipleObjects(Count, PWOHandleArray(@Events),
-        False, WriteTimeoutMs);
-      if Status <> WAIT_OBJECT_0 then
+{ **********************************************************
+  function WritePanel
+  Send one complete report. Shutdown returns False and I/O errors raise exceptions.
+********************************************************** }
+function WritePanel(var H: THandle; const Report: TReport; StopEvent: THandle): Boolean;
+var
+  Written: DWORD;
+begin
+  ReapCancelled;
+  Result := (StopEvent = 0) or (WaitForSingleObject(StopEvent, 0) <> WAIT_OBJECT_0);
+  if Result then
+  begin
+    Buffer := Report;
+    FillChar(Op, SizeOf(Op), 0);
+    Op.hEvent := CreateEvent(nil, True, False, nil);
+    if Op.hEvent = 0 then
+      RaiseLastOSError;
+    try
+      if not WriteFile(H, Buffer, SizeOf(Buffer), Written, @Op) then
       begin
-        Err := GetLastError;
-        // Cancellation is asynchronous and may race normal completion.
-        // Transfer ownership until the completion event signals. Never
-        // reuse the buffer or queue another report while it is pending.
-        CancelRequest(H, @Op);
-        Retired := H;
-        H := 0;
-        if Status = WAIT_OBJECT_0 + 1 then Exit;
-        if Status = WAIT_TIMEOUT then
-          raise Exception.CreateFmt('HID write timed out after %d ms', [WriteTimeoutMs]);
-        RaiseLastOSError(Err);
+        if GetLastError <> ERROR_IO_PENDING then
+          RaiseLastOSError;
+        Result := AwaitWrite(H, StopEvent, Written);
       end;
-      if not GetOverlappedResult(H, Op, Written, False) then RaiseLastOSError;
+      if Result and (Written <> SizeOf(Buffer)) then
+        raise Exception.CreateFmt('Incomplete HID write (%d of %d bytes)', [Written, SizeOf(Buffer)]);
+    finally
+      if Retired = 0 then
+        CloseHandle(Op.hEvent);
     end;
-    if Written <> SizeOf(Buffer) then
-      raise Exception.CreateFmt('Incomplete HID write (%d of %d bytes)',
-        [Written, SizeOf(Buffer)]);
-    Result := True;
-  finally
-    if Retired = 0 then CloseHandle(Op.hEvent);
   end;
 end;
 

@@ -105,7 +105,7 @@ object FormMain: TFormMain
     Top = 241
     Width = 392
     TabOrder = 7
-    ReadOnly = True
+    Text = 'Edit5'
   end
   object Label5: TLabel
     Left = 11
@@ -120,7 +120,7 @@ object FormMain: TFormMain
     Top = 296
     Width = 392
     TabOrder = 8
-    ReadOnly = True
+    Text = 'Edit6'
   end
   object Label6: TLabel
     Left = 11
@@ -130,26 +130,22 @@ object FormMain: TFormMain
     Caption = 'PowerShell command:  ADD TO STARTUP AS A SYSTEM SERVICE:'
   end
   object SpeedButton1: TSpeedButton
-    Hint = 'Copy PowerShell logon command'
-    ShowHint = True
-    OnClick = CopyCommand
     Left = 412
     Height = 28
     Top = 237
     Width = 28
     Images = ImageList1
     ImageIndex = 0
+    OnClick = CopyCommand
   end
   object SpeedButton2: TSpeedButton
-    Hint = 'Copy PowerShell service command'
-    ShowHint = True
-    OnClick = CopyCommand
     Left = 412
     Height = 28
     Top = 295
     Width = 28
     Images = ImageList1
     ImageIndex = 0
+    OnClick = CopyCommand
   end
   object Panel1: TPanel
     Left = 9

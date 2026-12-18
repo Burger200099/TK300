@@ -6,7 +6,7 @@ unit TKBkg;
 // ============================================
 // Both service and standalone modes use Monitor. UpdatePanel collects one
 // sample and sends up to four independent USB HID output reports. The GUI
-// and this unit share Device, AddrMap and Packet in frmMain.pas.
+// and this unit share AddrMap and Packet in frmMain.pas.
 // PanelIO defines TReport and handles timed, cancellable writes.
 //
 // What is Modbus here?
@@ -78,43 +78,38 @@ var
     Proc: Pointer;
   end;
 
-// Windows Service Control Manager functions
+{ **********************************************************
+  function Dispatch
+  Connect the service table to Windows until the service stops.
+********************************************************** }
+function Dispatch(P: Pointer): LongBool; stdcall; external 'advapi32.dll' name 'StartServiceCtrlDispatcherA';
 
-function Dispatch(P: Pointer): LongBool; stdcall;
-  external 'advapi32.dll'
-  name 'StartServiceCtrlDispatcherA';
+{ **********************************************************
+  function RegisterCtrl
+  Register the control callback and obtain a status handle.
+********************************************************** }
+function RegisterCtrl(N: PAnsiChar; P: Pointer): PtrUInt; stdcall; external 'advapi32.dll' name 'RegisterServiceCtrlHandlerA';
 
-function RegisterCtrl(
-  N: PAnsiChar;
-  P: Pointer
-): PtrUInt; stdcall;
-  external 'advapi32.dll'
-  name 'RegisterServiceCtrlHandlerA';
+{ **********************************************************
+  function ReportStatus
+  Submit a service status record to the Service Control Manager.
+********************************************************** }
+function ReportStatus(H: PtrUInt; P: Pointer): LongBool; stdcall; external 'advapi32.dll' name 'SetServiceStatus';
 
-function ReportStatus(
-  H: PtrUInt;
-  P: Pointer
-): LongBool; stdcall;
-  external 'advapi32.dll'
-  name 'SetServiceStatus';
-
-// Report current service state to Windows
-
+{ **********************************************************
+  procedure Report
+  Tell Windows the service state, accepted controls and exit code.
+********************************************************** }
 procedure Report(State: DWORD; Err: DWORD = 0);
 var
   S: TServiceStatus;
 begin
   FillChar(S, SizeOf(S), 0);
-
   S.dwServiceType := SERVICE_WIN32_OWN_PROCESS;
   S.dwCurrentState := State;
   S.dwWin32ExitCode := Err;
-
   if State = SERVICE_RUNNING then
-    S.dwControlsAccepted :=
-      SERVICE_ACCEPT_STOP or
-      SERVICE_ACCEPT_SHUTDOWN;
-
+    S.dwControlsAccepted := SERVICE_ACCEPT_STOP or SERVICE_ACCEPT_SHUTDOWN;
   if State = SERVICE_STOP_PENDING then
   begin
     // Windows receives a ten-second estimate for cleanup. This hint
@@ -122,115 +117,108 @@ begin
     S.dwCheckPoint := 1;
     S.dwWaitHint := 10000;
   end;
-
   ReportStatus(StatusHandle, @S);
 end;
 
-// Handle service stop and Windows shutdown
-
+{ **********************************************************
+  procedure Control
+  Signal the monitor to stop and leave cleanup to its thread.
+********************************************************** }
 procedure Control(Code: DWORD); stdcall;
 begin
-  if Code in [
-    SERVICE_CONTROL_STOP,
-    SERVICE_CONTROL_SHUTDOWN
-  ] then
+  if Code in [SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN] then
   begin
     Report(SERVICE_STOP_PENDING);
     SetEvent(DoneEvent);
   end;
 end;
 
-// Collect statistics and update physical display
-
+{ **********************************************************
+  procedure UpdatePanel
+  Send each available reading in panel address order.
+  Only a completed batch clears an earlier update fault.
+********************************************************** }
 procedure UpdatePanel;
 var
   V: array[0..3] of Integer;
   I: Integer;
   R: TReport;
   H: THandle;
+  Complete: Boolean;
+  WaitResult: DWORD;
 begin
   // Keep signed samples until the availability check. Passing -1 to
   // Packet's Byte parameter could otherwise produce 255 or a range error.
   // A failed GPU read closes ADLX so the next cycle can initialize afresh.
   V[0] := -1;
-
-  // Initialize ADLX if necessary.
-  // InitAMDTemperature returns immediately
-  // when already initialized.
-
-  if InitAMDTemperature then
+  if InitAMDTemperature then  // Reuse the ADLX session when available.
   begin
     V[0] := Round(GetGPUTemperature);
-
     if V[0] < 0 then
       CloseAMDTemperature;
   end;
-
   if V[0] < 0 then
     LogFault(mfGPU, AMDTemperatureError + ' Remaining fields will still be sent.')
   else
     LogRecovery(mfGPU);
-
   V[1] := GetCPUUsage;
   V[2] := GetRAMUsage;
   V[3] := GetSSDUsage('C');
-
-  // Open once per batch. A later cycle can reopen the device after
-  // a transient failure, provided its configured HID path still matches.
-  H := OpenPanel(frmMain.Device);
-
+  H := OpenPanel;  // HIDDevice rediscovers the panel if its cached path fails.
   try
-    for I := 0 to 3 do
+    Complete := True;
+    for I := Low(V) to High(V) do
     begin
-      // Skip unavailable measurements
-      if V[I] < 0 then
+      if V[I] < 0 then  // Leave unavailable fields unchanged.
         Continue;
-
       // Index I must match the address table above. An omitted reading
       // does not clear its field. A later failure cannot undo earlier writes.
       R := Packet(AddrMap[I], V[I]);
-
-      if not WritePanel(H, R, DoneEvent) then Exit;
-
-      // Interruptible delay between HID reports
-      if (I < 3) and
-         (WaitForSingleObject(DoneEvent, 50)
-          <> WAIT_TIMEOUT) then
-        Exit;
+      Complete := WritePanel(H, R, DoneEvent);  // False indicates shutdown.
+      if Complete and (I < High(V)) then
+      begin
+        WaitResult := WaitForSingleObject(DoneEvent, 50);  // Interruptible inter-report delay.
+        if WaitResult = WAIT_FAILED then
+          RaiseLastOSError;
+        Complete := WaitResult = WAIT_TIMEOUT;
+      end;
+      if not Complete then
+        Break;
     end;
-
   finally
     ClosePanel(H);
   end;
-  // A cancelled batch exits through finally without reporting recovery.
-  LogRecovery(mfUpdate);
+  if Complete then
+    LogRecovery(mfUpdate);
 end;
 
-// Optional second argument for -service or -silent, e.g. -silent -t:2000.
-// The value is the actual wait in milliseconds. HID writes and sampling
-// add to the elapsed cycle time. Zero internally means use legacy timing.
+{ **********************************************************
+  function ParseMonitorDelay
+  Read the optional wait in milliseconds, as in -silent -t:2000.
+  Return zero for missing or invalid input to keep default timing.
+********************************************************** }
 function ParseMonitorDelay(const Arg: string): DWORD;
 var
   I: Integer;
   Value: Int64;
 begin
   Result := 0;
-  if (Length(Arg) < 4) or not SameText(Copy(Arg, 1, 3), '-t:') then
-    Exit;
-
-  // Accept decimal digits only. Avoid a busy loop (0) and the Windows
-  // INFINITE sentinel. Invalid or missing values keep the old defaults.
-  for I := 4 to Length(Arg) do
-    if not (Arg[I] in ['0'..'9']) then
-      Exit;
-
-  if TryStrToInt64(Copy(Arg, 4, MaxInt), Value) and
-     (Value > 0) and (Value < Int64(High(DWORD))) then
-    Result := DWORD(Value);
+  if (Length(Arg) >= 4) and SameText(Copy(Arg, 1, 3), '-t:') then
+  begin
+    I := 4;  // First digit after the prefix.
+    while (I <= Length(Arg)) and (Arg[I] in ['0'..'9']) do
+      Inc(I);
+    if (I > Length(Arg)) and TryStrToInt64(Copy(Arg, 4, MaxInt), Value) then
+      if (Value > 0) and (Value < Int64(High(DWORD))) then  // Exclude zero and INFINITE.
+        Result := DWORD(Value);
+  end;
 end;
 
-// Background monitoring loop
-
+{ **********************************************************
+  procedure Monitor
+  Poll until shutdown, retry failed updates after five seconds
+  and release the AMD session even when an exception propagates.
+********************************************************** }
 procedure Monitor(const Mode: string);
 var
   Delay, WaitResult: DWORD;
@@ -239,18 +227,17 @@ begin
     // Seed the cumulative counters before waiting for the first sample.
     // This call is outside the retry block, so a startup failure propagates.
     ResetCPUUsage;
-
     Delay := MonitorDelay;
     if Delay = 0 then
       Delay := 1500;
-
-    LogInfo(EventStarted, Mode + ' started. Initial wait: ' +
-      UIntToStr(Delay) + ' ms.');
+    LogInfo(EventStarted, Mode + ' started. Initial wait: ' + UIntToStr(Delay) + ' ms.');
     while True do
     begin
       WaitResult := WaitForSingleObject(DoneEvent, Delay);
-      if WaitResult = WAIT_OBJECT_0 then Break;
-      if WaitResult <> WAIT_TIMEOUT then RaiseLastOSError;
+      if WaitResult = WAIT_OBJECT_0 then
+        Break;
+      if WaitResult <> WAIT_TIMEOUT then
+        RaiseLastOSError;
       try
         UpdatePanel;
 
@@ -260,92 +247,76 @@ begin
         Delay := MonitorDelay;
         if Delay = 0 then
           Delay := 1350;
-
       except
         on E: Exception do
         begin
           LogFault(mfUpdate, E.Message + ' Retrying in five seconds.');
-          OutputDebugStringA(
-            PAnsiChar('TK300: ' + E.Message)
-          );
-
-          // Retry after five seconds
-          Delay := 5000;
+          OutputDebugStringA(PAnsiChar('TK300: ' + E.Message));
+          Delay := 5000;  // A successful retry restores the configured wait.
         end;
       end;
     end;
-
   finally
     CloseAMDTemperature;
   end;
   LogInfo(EventStopped, Mode + ' stopped.');
 end;
 
-// Windows service entry point
-
-procedure ServiceMain(
-  Argc: DWORD;
-  Argv: Pointer
-); stdcall;
+{ **********************************************************
+  procedure ServiceMain
+  Register the control handler, run the monitor and report the
+  final service status. Windows supplies Argc and Argv.
+********************************************************** }
+procedure ServiceMain(Argc: DWORD; Argv: Pointer); stdcall;
 var
   Err: DWORD;
 begin
-  StatusHandle := RegisterCtrl(
-    Svc, @Control
-  );
-
+  StatusHandle := RegisterCtrl(Svc, @Control);
   if StatusHandle = 0 then
-  begin
-    LogError(EventFatal, 'Cannot register service handler: ' +
-      SysErrorMessage(GetLastError));
-    Exit;
-  end;
-
-  Err := 0;
-
-  Report(SERVICE_RUNNING);
-
-  try
-    Monitor('TK300 service');
-  except
-    on E: Exception do
     begin
-      Err := 1064; // ERROR_EXCEPTION_IN_SERVICE
-      LogError(EventFatal, 'Service terminated: ' + E.Message);
-    end;
-    else
+      LogError(EventFatal, 'Cannot register service handler: ' + SysErrorMessage(GetLastError));
+    end
+  else
     begin
-      Err := 1064;
-      LogError(EventFatal, 'Service terminated unexpectedly.');
+      Err := 0;
+      Report(SERVICE_RUNNING);
+      try
+        Monitor('TK300 service');
+      except
+        on E: Exception do
+          begin
+            Err := 1064; // ERROR_EXCEPTION_IN_SERVICE
+            LogError(EventFatal, 'Service terminated: ' + E.Message);
+          end;
+        else
+          begin
+            Err := 1064;
+            LogError(EventFatal, 'Service terminated unexpectedly.');
+          end;
+      end;
+      Report(SERVICE_STOPPED, Err);
     end;
-  end;
-
-  Report(SERVICE_STOPPED, Err);
 end;
 
-// Public entry point for both background modes
-
+{ **********************************************************
+  procedure RunBackground
+  Prepare the shared stop event and start the monitor through
+  the Windows dispatcher or directly in silent mode.
+********************************************************** }
 procedure RunBackground(AsService: Boolean);
 begin
-  // Read once before Windows can call ServiceMain on another thread.
-  MonitorDelay := ParseMonitorDelay(ParamStr(2));
+  MonitorDelay := ParseMonitorDelay(ParamStr(2));  // Read before starting the service thread.
   IsMultiThread := True;
-
   // Unnamed, manual reset, initially unsignaled. Create it before
   // registering the callback and keep it alive until Dispatch returns.
-  DoneEvent := CreateEvent(
-    nil, True, False, nil
-  );
-
+  DoneEvent := CreateEvent(nil, True, False, nil);
   if DoneEvent = 0 then
     RaiseLastOSError;
-
   try
     if AsService then
     begin
       Table[0].Name := Svc;
       Table[0].Proc := @ServiceMain;
-
       if not Dispatch(@Table[0]) then
       begin
         ExitCode := GetLastError;
@@ -354,7 +325,6 @@ begin
     end
     else
       Monitor('TK300 silent monitor');
-
   finally
     CloseHandle(DoneEvent);
   end;

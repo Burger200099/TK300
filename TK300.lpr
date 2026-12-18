@@ -10,7 +10,7 @@ uses
   athreads,
   {$ENDIF}
   Interfaces,
-  Forms, SystemStats, TKBkg, SysUtils, frmMain, WinEvent
+  Forms, SystemStats, TKBkg, SysUtils, frmMain, WinEvent, PanelIO, HIDDevice
   {$IFDEF WINDOWS}, Windows {$ENDIF};
 
 {$R *.res}
@@ -82,7 +82,7 @@ begin
 
     // Normal GUI mode
     RequireDerivedFormResource := True;
-    Application.Scaled := True;
+  Application.Scaled:=True;
 
     {$PUSH}{$WARN 5044 OFF}
     Application.MainFormOnTaskbar := True;
